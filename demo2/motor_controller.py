@@ -155,7 +155,7 @@ for device in (switch20, switch21):
 
 
 def motor_worker(motor):
-    global remaining17, remaining23
+    global remaining17, remaining23, position17, position23
     is17 = motor == '17'
     event = moving17 if is17 else moving23
     pulse = PUL17 if is17 else PUL23
@@ -233,6 +233,7 @@ def start_motor(motor, direction, steps=None):
 
 
 def process_command(line):
+    global remaining17, remaining23, position17, position23
     parts = line.strip().upper().split()
     if not parts:
         return True

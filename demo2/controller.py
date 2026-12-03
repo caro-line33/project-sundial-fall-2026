@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QSpinBox
 )
 
-HOST = '35.9.42.197'
+HOST = '35.12.214.74'
 USERNAME = 'ece489'
 PASSWORD = 'Sundial'
 REMOTE_SCRIPT = '/home/ece489/ece480fall2026/demo2/motor_controller.py'
