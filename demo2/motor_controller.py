@@ -34,11 +34,14 @@ shutdown = threading.Event()
 state_lock = threading.RLock()
 
 # All fields below are accessed/modified under state_lock.
+# All fields below are accessed/modified under state_lock.
 direction17 = 1
 direction23 = 1
 remaining17 = None
 remaining23 = None
 
+position17 = 0
+position23 = 0
 
 def engaged(device, engaged_when_active):
     return device.is_active == engaged_when_active
@@ -175,6 +178,13 @@ def motor_worker(motor):
             pulse.on()
             time.sleep(STEP_HIGH_S)
             pulse.off()
+
+            # Update signed position after each step pulse.
+            if is17:
+                position17 += direction17
+            else:
+                position23 += direction23
+
             if remaining is not None:
                 remaining -= 1
                 if is17:
