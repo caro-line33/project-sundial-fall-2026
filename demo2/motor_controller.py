@@ -69,12 +69,23 @@ def print_status():
                                      'CONTINUOUS' if moving[m].is_set() else 0)
             fields['POSITION'+m] = position[m]
         print('STATUS ' + ' '.join(f'{k}={v}' for k,v in fields.items()), flush=True)
-
+        
 def stop_locked(motor):
-    for m in (('17','23') if motor == 'ALL' else (motor,)):
+
+    motors = (
+        ('17', '23')
+        if motor == 'ALL'
+        else (motor,)
+    )
+
+    for m in motors:
+
         moving[m].clear()
-        remaining[m] = None
+
         pulses[m].off()
+
+        remaining[m] = None
+
         enables[m].off()
 
 def stop_motor(motor):
@@ -104,59 +115,139 @@ def limits_changed():
         print_status()
 
 def motor_worker(motor):
+
     event = moving[motor]
     pulse = pulses[motor]
+
     try:
         while not shutdown.is_set():
+
             if not event.wait(timeout=0.1):
                 continue
+
             with state_lock:
+
                 if shutdown.is_set() or not event.is_set():
                     continue
+
                 if not can_move(motor, direction[motor]):
                     stop_locked(motor)
-                    print(f'NEMA{motor}_STOPPED_INTERLOCK', flush=True)
+                    print(
+                        f'NEMA{motor}_STOPPED_INTERLOCK',
+                        flush=True
+                    )
                     print_status()
                     continue
+
+                # Ensure driver is enabled
+                if not enables[motor].is_active:
+                    enables[motor].on()
+                    time.sleep(0.005)
+
+                # Generate one complete step pulse
                 pulse.on()
                 time.sleep(STEP_HIGH_S)
                 pulse.off()
-                # Count every completed pulse, including continuous movement.
+
+                # Update position counter
                 position[motor] += direction[motor]
+
+                # Fixed-step movement
                 if remaining[motor] is not None:
+
                     remaining[motor] -= 1
-                    if remaining[motor] == 0:
+
+                    if remaining[motor] <= 0:
+
                         stop_locked(motor)
-                        print(f'NEMA{motor}_COMPLETE', flush=True)
+
+                        print(
+                            f'NEMA{motor}_COMPLETE',
+                            flush=True
+                        )
+
                         print_status()
-            shutdown.wait(STEP_LOW_S)
+
+            time.sleep(STEP_LOW_S)
+
     except Exception as exc:
+
+        print(
+            f'ERROR_MOTOR{motor}: {type(exc).__name__}: {exc}',
+            flush=True
+        )
+
         shutdown.set()
-        print(f'ERROR_MOTOR{motor}: {exc}', flush=True)
+
     finally:
+
         with state_lock:
-            stop_locked(motor)
+            stop_locked('ALL')
 
 def start_motor(motor, d, steps=None):
-    if d not in (-1,1) or (steps is not None and steps <= 0):
-        print('ERROR_INVALID_MOVE', flush=True)
+
+    if d not in (-1, 1):
+        print('ERROR_INVALID_DIRECTION', flush=True)
         return
+
+    if steps is not None and steps <= 0:
+        print('ERROR_INVALID_STEPS', flush=True)
+        return
+
     with state_lock:
+
         if shutdown.is_set():
             return
+
         if moving[motor].is_set():
-            print(f'ERROR_NEMA{motor}_BUSY_STOP_FIRST', flush=True)
+            print(
+                f'ERROR_NEMA{motor}_BUSY_STOP_FIRST',
+                flush=True
+            )
             return
+
         if not can_move(motor, d):
-            print(f'ERROR_NEMA{motor}_INTERLOCK', flush=True)
+            print(
+                f'ERROR_NEMA{motor}_INTERLOCK',
+                flush=True
+            )
+            print_status()
             return
+
+        # Ensure STEP starts LOW
+        pulses[motor].off()
+
+        # Set direction
         direction[motor] = d
+
+        if d == 1:
+            dirs[motor].on()
+        else:
+            dirs[motor].off()
+
+        # Set number of steps
         remaining[motor] = steps
-        dirs[motor].on() if d == 1 else dirs[motor].off()
+
+        # Enable motor driver
         enables[motor].on()
+
+        # Allow driver and direction signals to settle
+        time.sleep(0.005)
+
+        # Start movement only after hardware is configured
         moving[motor].set()
-        mode = 'CONTINUOUS' if steps is None else f'STEPS={steps}'
-        print(f'NEMA{motor}_STARTED DIRECTION={d} {mode}', flush=True)
+
+        mode = (
+            'CONTINUOUS'
+            if steps is None
+            else f'STEPS={steps}'
+        )
+
+        print(
+            f'NEMA{motor}_STARTED DIRECTION={d} {mode}',
+            flush=True
+        )
+
         print_status()
 
 def process_command(line):
