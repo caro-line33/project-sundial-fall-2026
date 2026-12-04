@@ -5,21 +5,48 @@ from gpiozero import DigitalInputDevice, DigitalOutputDevice
 from gpiozero.pins.lgpio import LGPIOFactory
 
 factory = LGPIOFactory()
-sensor7 = DigitalInputDevice(7, pull_up=True, bounce_time=0.01, pin_factory=factory)
-sensor8 = DigitalInputDevice(8, pull_up=True, bounce_time=0.01, pin_factory=factory)
-switch20 = DigitalInputDevice(20, pull_up=True, bounce_time=0.01, pin_factory=factory)
-switch21 = DigitalInputDevice(21, pull_up=True, bounce_time=0.01, pin_factory=factory)
-PUL23 = DigitalOutputDevice(23, pin_factory=factory)
-DIR23 = DigitalOutputDevice(22, pin_factory=factory)
-ENA23 = DigitalOutputDevice(24, active_high=False, initial_value=False, pin_factory=factory)
-PUL17 = DigitalOutputDevice(26, pin_factory=factory)
-DIR17 = DigitalOutputDevice(6, pin_factory=factory)
-ENA17 = DigitalOutputDevice(5, active_high=False, initial_value=False, pin_factory=factory)
-# Verify sensor and driver polarities before enabling motor power.
+
+# PIN ASSIGNMENTS
+dut_alignment_pin = 7
+home_position_pin = 8
+forward_limit_pin = 20
+backward_limit_pin = 21
+pul23_pin = 23
+dir23_pin = 22
+ena23_pin = 24
+pul17_pin = 26
+dir17_pin = 6
+ena17_pin = 5
+
+# PHOTO INTERRUPTER SENSORS
+dut_alignment_sensor = DigitalInputDevice(dut_alignment_pin, pull_up=True, bounce_time=0.01, pin_factory=factory)
+home_position_sensor = DigitalInputDevice(home_position_pin, pull_up=True, bounce_time=0.01, pin_factory=factory)
+
+# LIMIT SWITCH SENSORS
+forward_limit_sensor = DigitalInputDevice(forward_limit_pin, pull_up=True, bounce_time=0.01, pin_factory=factory)
+backward_limit_sensor = DigitalInputDevice(backward_limit_pin, pull_up=True, bounce_time=0.01, pin_factory=factory)
+
+# NEMA 23 MOTOR CONTROL PINS
+PUL23 = DigitalOutputDevice(pul23_pin, pin_factory=factory)
+DIR23 = DigitalOutputDevice(dir23_pin, pin_factory=factory)
+ENA23 = DigitalOutputDevice(ena23_pin, active_high=False, initial_value=False, pin_factory=factory)
+
+# NEMA 17 MOTOR CONTROL PINS
+PUL17 = DigitalOutputDevice(pul17_pin, pin_factory=factory)
+DIR17 = DigitalOutputDevice(dir17_pin, pin_factory=factory)
+ENA17 = DigitalOutputDevice(ena17_pin, active_high=False, initial_value=False, pin_factory=factory)
+
+# SENSOR POLARITIES (this does not need to change unless you change the wiring of the sensors)
 OPTICAL_ENGAGED_WHEN_ACTIVE = True
 LIMIT_ENGAGED_WHEN_ACTIVE = True
+
+# MOTOR CONTROL PARAMETERS
 STEP_HIGH_S = 0.001
 STEP_LOW_S = 0.005
+ENABLE_SETTLE_S = 0.5
+DIR_SETTLE_S = 0.005
+
+# STATE VARIABLES
 state_lock = threading.RLock()
 shutdown = threading.Event()
 moving = {m: threading.Event() for m in ('17', '23')}
@@ -30,27 +57,30 @@ pulses = {'17': PUL17, '23': PUL23}
 dirs = {'17': DIR17, '23': DIR23}
 enables = {'17': ENA17, '23': ENA23}
 
+# CHECK IF SENSOR IS ENGAGED BASED ON POLARITY
 def engaged(device, polarity):
     return device.is_active == polarity
 
-def sensor7_engaged():
-    return engaged(sensor7, OPTICAL_ENGAGED_WHEN_ACTIVE)
+# SENSOR STATE CHECK FUNCTIONS
+def dut_alignment_sensor_engaged():
+    return engaged(dut_alignment_sensor, OPTICAL_ENGAGED_WHEN_ACTIVE)
 
-def sensor8_engaged():
-    return engaged(sensor8, OPTICAL_ENGAGED_WHEN_ACTIVE)
+def home_position_sensor_engaged():
+    return engaged(home_position_sensor, OPTICAL_ENGAGED_WHEN_ACTIVE)
 
 def forward_limit():
-    return engaged(switch20, LIMIT_ENGAGED_WHEN_ACTIVE)
+    return engaged(forward_limit_sensor, LIMIT_ENGAGED_WHEN_ACTIVE)
 
 def backward_limit():
-    return engaged(switch21, LIMIT_ENGAGED_WHEN_ACTIVE)
+    return engaged(backward_limit_sensor, LIMIT_ENGAGED_WHEN_ACTIVE)
 
 def home_position():
-    return sensor7_engaged() and sensor8_engaged()
+    return dut_alignment_sensor_engaged() and home_position_sensor_engaged()
 
 def dut_aligned():
-    return sensor7_engaged()
+    return engaged(dut_alignment_sensor, OPTICAL_ENGAGED_WHEN_ACTIVE)
 
+# SENSOR MOVEMENT POLICIES
 def can_move(motor, d):
     if motor == '17':
         return backward_limit() and not forward_limit() and not moving['23'].is_set()
@@ -58,9 +88,10 @@ def can_move(motor, d):
         return False
     return (not forward_limit() and dut_aligned()) if d == 1 else not backward_limit()
 
+# PRINT STATUS OF ALL SENSORS AND MOTORS
 def print_status():
     with state_lock:
-        fields = dict(SENSOR7=sensor7_engaged(), SENSOR8=sensor8_engaged(),
+        fields = dict(SENSOR7=dut_alignment_sensor_engaged(), SENSOR8=home_position_sensor_engaged(),
                       HOME=home_position(), DUT_ALIGNED=dut_aligned(),
                       FORWARD_LIMIT=forward_limit(), BACKWARD_LIMIT=backward_limit())
         for m in ('17', '23'):
@@ -69,7 +100,8 @@ def print_status():
                                      'CONTINUOUS' if moving[m].is_set() else 0)
             fields['POSITION'+m] = position[m]
         print('STATUS ' + ' '.join(f'{k}={v}' for k,v in fields.items()), flush=True)
-        
+
+# STOP MOTOR FUNCTION
 def stop_locked(motor):
 
     motors = (
@@ -139,10 +171,12 @@ def motor_worker(motor):
                     print_status()
                     continue
 
-                # Ensure driver is enabled
+                # Stop if driver is unexpectedly disabled
                 if not enables[motor].is_active:
-                    enables[motor].on()
-                    time.sleep(0.005)
+                    stop_locked(motor)
+                    print(f'ERROR_NEMA{motor}_DISABLED', flush=True)
+                    print_status()
+                    continue
 
                 # Generate one complete step pulse
                 pulse.on()
@@ -159,7 +193,14 @@ def motor_worker(motor):
 
                     if remaining[motor] <= 0:
 
-                        stop_locked(motor)
+                        if motor == '17':
+                            # Stop sending pulses but maintain holding torque
+                            event.clear()
+                            remaining[motor] = None
+                            pulse.off()
+
+                        else:
+                            stop_locked(motor)
 
                         print(
                             f'NEMA{motor}_COMPLETE',
@@ -217,7 +258,12 @@ def start_motor(motor, d, steps=None):
         # Ensure STEP starts LOW
         pulses[motor].off()
 
-        # Set direction
+        # Enable driver only if not already enabled
+        if not enables[motor].is_active:
+            enables[motor].on()
+            time.sleep(ENABLE_SETTLE_S)
+
+        # Set direction after enabling driver
         direction[motor] = d
 
         if d == 1:
@@ -225,16 +271,22 @@ def start_motor(motor, d, steps=None):
         else:
             dirs[motor].off()
 
+        time.sleep(DIR_SETTLE_S)
+
+        # Recheck safety conditions after settling
+        if shutdown.is_set() or not can_move(motor, d):
+            stop_locked(motor)
+            print(
+                f'ERROR_NEMA{motor}_INTERLOCK',
+                flush=True
+            )
+            print_status()
+            return
+
         # Set number of steps
         remaining[motor] = steps
 
-        # Enable motor driver
-        enables[motor].on()
-
-        # Allow driver and direction signals to settle
-        time.sleep(0.005)
-
-        # Start movement only after hardware is configured
+        # Start movement
         moving[motor].set()
 
         mode = (
