@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QMainWindow, QLabel, QLineEdit,
     QHBoxLayout, QFrame, QSplitter, QTextEdit, QComboBox, QStackedWidget, QMessageBox
 )
-from PyQt6.QtCore import Qt, QEvent, QTimer, QVariantAnimation
+from PyQt6.QtCore import Qt, QEvent, QTimer
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from workers import ConnectWorker, Nema17Worker, Nema23Worker
@@ -472,7 +472,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("Project Sundial")
+        self.setWindowTitle("Project Sundial — HARDWARE CONTROL")
         self.setGeometry(100, 100, 1000, 700)
 
         self.central_widget = BackgroundWidget(Path(__file__).resolve().with_name("space.jpg"))
@@ -828,9 +828,9 @@ class MainWindow(QMainWindow):
         # NEMA 17
         self.nema17_info = QGroupBox("NEMA 17 Connections")
 
-        self.en_17 = EntryLine("EN Pin:", 5)
-        self.dir_17 = EntryLine("DIR Pin:", 6)
-        self.step_17 = EntryLine("STEP Pin:", 26)
+        self.en_17 = EntryLine("EN Pin:", 12)
+        self.dir_17 = EntryLine("DIR Pin:", 20)
+        self.step_17 = EntryLine("STEP Pin:", 21)
 
         self.M0_17 = EntryLine("M0:", 14)
         self.M1_17 = EntryLine("M1:", 15)
@@ -885,7 +885,7 @@ class MainWindow(QMainWindow):
 
         self.testing_setup = InfoBox(
             "3. Enter Testing Parameters",
-            "Click a board position to select it.",
+            "Click a board position to select it. Double-click a device name to rename it.",
             button_text=None
         )
 
@@ -1040,7 +1040,7 @@ class MainWindow(QMainWindow):
         self.testing_setup.setEnabled(self.motor_pins)
         self.log("Connected to Raspberry Pi.", "success")
         self.update_navigation()
-        #self.pages.setCurrentIndex(1)
+        self.pages.setCurrentIndex(1)
 
     def rp_connection_error(self, message):
         # A failed replacement connection leaves a previous live session intact.
@@ -1333,30 +1333,16 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.dispatch_origin_move)
 
     def motor_move_completed(self, motor, delta, message):
-        def finish_move():
-            self.motor_command_pending = False
-            self.log(message, "success")
-            self.refresh_position_displays()
-            self.log_motor_positions()
-
-            if self.returning_to_origin:
-                QTimer.singleShot(0, self.dispatch_origin_move)
-
+        # Update only after a successful worker result, on the GUI thread.
         if motor == "nema17":
             self.nema17_position_deg += delta
-
-            start_angle = self.dut_selector.angle_deg
-            animation = QVariantAnimation(self)
-            animation.setStartValue(start_angle)
-            animation.setEndValue(start_angle + delta)
-            animation.setDuration(360)
-            animation.valueChanged.connect(self.dut_selector.set_angle)
-            animation.finished.connect(finish_move)
-            animation.finished.connect(animation.deleteLater)
-            animation.start()
+            self.dut_selector.set_angle(self.nema17_position_deg)
         else:
             self.nema23_position_steps += delta
-            finish_move()
+        self.motor_command_pending = False
+        self.log(message, "success")
+        self.refresh_position_displays()
+        self.log_motor_positions()
 
     def log_motor_positions(self):
         for motor, known in self.position_known.items():
