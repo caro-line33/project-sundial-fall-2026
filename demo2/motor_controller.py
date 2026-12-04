@@ -339,9 +339,9 @@ def process_command(line):
     return True
 
 def main():
-    for device in (sensor7,sensor8):
+    for device in (dut_alignment_sensor, home_position_sensor):
         device.when_activated = device.when_deactivated = sensor_changed
-    for device in (switch20,switch21):
+    for device in (forward_limit_sensor, backward_limit_sensor):
         device.when_activated = device.when_deactivated = limits_changed
     threads = [threading.Thread(target=motor_worker,args=(m,)) for m in position]
     for thread in threads:
@@ -360,7 +360,14 @@ def main():
             stop_locked('ALL')
         for thread in threads:
             thread.join()
-        for device in (sensor7,sensor8,switch20,switch21,PUL17,DIR17,ENA17,PUL23,DIR23,ENA23):
+        for device in (
+            dut_alignment_sensor,
+            home_position_sensor,
+            forward_limit_sensor,
+            backward_limit_sensor,
+            PUL17, DIR17, ENA17,
+            PUL23, DIR23, ENA23
+        ):
             device.close()
         factory.close()
         print('SHUTDOWN_COMPLETE', flush=True)
