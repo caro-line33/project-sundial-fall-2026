@@ -35,7 +35,7 @@ class SSHWorker(QThread):
         ssh.load_system_host_keys()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         try:
-            ssh.connect(HOST, username=USERNAME, password=PASSWORD, port=22,
+            ssh.connect(HOST, username=USERNAME, password='Sundial', port=22,
                         timeout=8, auth_timeout=8, banner_timeout=8)
             stdin, stdout, stderr = ssh.exec_command(f'python3 -u {REMOTE_SCRIPT}')
             channel = stdout.channel
