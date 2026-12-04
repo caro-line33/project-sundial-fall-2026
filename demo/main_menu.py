@@ -886,6 +886,10 @@ class MainWindow(QMainWindow):
             self.refresh_position_displays(); self.refresh_current_device_label()
             if self.pending and self.pending[0]=='jog_idle' and self.status_fields.get('MOVING'+self.pending[1])=='False':
                 self.pending=None; self.command_timer.stop()
+            if self.pending and self.pending[0]=='rear_check':
+                if self.status_fields.get('BACKWARD_LIMIT')=='True' and self.status_fields.get('FORWARD_LIMIT')=='False' and self.status_fields.get('MOVING23')=='False':
+                    self.pending=None; self.command_timer.stop(); self.after_move()
+                else: self.stop_all(); self.log('Rear limit not confirmed', 'error')
             if self.pending and self.pending[0]=='complete':
                 _,m,target=self.pending
                 if self.status_fields.get('MOVING'+m)=='False' and int(self.status_fields['POSITION'+m])==target:
@@ -901,11 +905,17 @@ class MainWindow(QMainWindow):
             if not self.zero_wait:
                 self.origin_set=True; self.position_known={"nema17":True,"nema23":True}; self.command_timer.stop()
             return
+        if self.pending and self.pending[0]=='retract' and line=='NEMA23_COMPLETE':
+            self.stop_all(); self.log('Rear switch not reached within 3000 pulses.', 'error'); return
+        if self.pending and self.pending[0]=='retract' and line=='NEMA23_STOPPED_INTERLOCK':
+            self.pending=('rear_check',); return
         if self.pending and self.pending[0]=='move' and line==f'NEMA{self.pending[1]}_COMPLETE':
             self.pending=('complete',*self.pending[1:]); return
         if self.pending and self.pending[0]=='jog_stop' and line==f'STOPPED MOTOR={self.pending[1]}':
             self.pending=('jog_idle',self.pending[1]); return
         if line.startswith('ERROR') or '_STOPPED_' in line or line.startswith('STOPPED'):
+            if self.pending or self.active_dut is not None:
+                self.send('STOP ALL')
             self.fail_move(line)
 
     def send(self,cmd):
@@ -968,30 +978,38 @@ class MainWindow(QMainWindow):
     def after_move(self):
         while self.sequence:
             m,d=self.sequence.pop(0)
+            if m=='rear':
+                if self.status_fields.get('BACKWARD_LIMIT')=='True' and self.status_fields.get('FORWARD_LIMIT')=='False':
+                    continue
+                if self.motors_busy() or not self.rp_connected:
+                    self.fail_move('Cannot retract'); return
+                self.pending=('retract',)
+                self.send('MOVE 23 BACKWARD 3000')
+                self.command_timer.start(40000); return
+            if m=='23' and d>0 and self.active_dut is not None and self.status_fields.get('DUT_ALIGNED')!='True':
+                self.stop_all(); self.log('DUT alignment sensor not triggered; forward movement blocked.', 'error'); return
             if d:
                 if not self.move(m,d): self.fail_move('Sequence could not start')
                 return
         if self.active_dut is not None:
-            self.log(f'DUT {self.active_dut} commanded position reached. Verify alignment before testing.', 'success')
+            self.log(f'DUT {self.active_dut} positioned and advanced 1500 pulses. Verify mating before testing.', 'success')
             self.continue_button.setEnabled(True)
 
     def begin_duts(self):
         if not self.origin_set or self.motors_busy() or self.active_dut is not None or self.sequence or not self.device_locations_q:
             self.log('Set physical home and select DUTs first.', 'warning'); return
-        if self.status_fields.get('BACKWARD_LIMIT')!='True':
-            self.log('Retract linear axis first.', 'error'); return
         self.dut_queue=list(self.device_locations_q); self.next_dut()
 
     def next_dut(self):
         if self.motors_busy() or not self.origin_set: return
         self.continue_button.setEnabled(False)
         if not self.dut_queue:
-            self.active_dut=None; self.log('DUT positioning sequence complete.', 'success'); return
+            self.active_dut=None; self.log('DUT positioning sequence complete; final DUT remains advanced.', 'success'); return
         self.active_dut=self.dut_queue.pop(0)
         current=int(self.status_fields['POSITION17'])
         target=round(-(self.active_dut-1)*self.ppr/12)
         delta=(target-current+self.ppr//2)%self.ppr-self.ppr//2
-        self.sequence=[('17',delta)]; self.after_move()
+        self.sequence=[('rear',0),('17',delta),('23',1500)]; self.after_move()
 
     def fail_move(self,msg):
         self.jog_timer.stop(); self.jog_motor=None
