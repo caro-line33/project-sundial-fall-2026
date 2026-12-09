@@ -163,8 +163,9 @@ class InfoBox(QGroupBox):
         self.entry_boxes.addLayout(layout)
 
 
-# Safety cap (pulses) when advancing NEMA 23 toward the forward limit switch
-ADVANCE_MAX_STEPS = 5000
+# Safety cap (pulses) for NEMA 23 travel to the forward / rear limit switches
+ADVANCE_MAX_STEPS = 7000
+RETRACT_MAX_STEPS = 7000
 
 
 class DUTSelector(QWidget):
@@ -311,19 +312,49 @@ class DUTSelector(QWidget):
 
 
 class SensorIndicator(QLabel):
-    """Coloured pill showing a photo-sensor state: True = green, False = red, None = grey (unknown)."""
-    def __init__(self, on_text, off_text):
+    """Coloured pill for a sensor state: True = on_color, False = off_color, None = grey (unknown)."""
+    def __init__(self, on_text, off_text, on_color='#2E7D32', off_color='#B71C1C'):
         super().__init__()
         self.on_text, self.off_text = on_text, off_text
+        self.on_color, self.off_color = on_color, off_color
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.set_state(None)
 
     def set_state(self, state):
-        text, color = {True: (self.on_text, '#2E7D32'), False: (self.off_text, '#B71C1C'),
+        text, color = {True: (self.on_text, self.on_color), False: (self.off_text, self.off_color),
                        None: (self.off_text.split(':')[0] + ': --', '#555555')}[state]
         self.setText(text)
         self.setStyleSheet(f'color: white; background-color: {color}; padding: 4px 10px; '
                            'border-radius: 5px; font-weight: 700;')
+
+
+class SensorPanel(QWidget):
+    """Row 1: derived DUT-aligned / home-reached. Row 2: every raw sensor (engaged / clear)."""
+    RAW = [('SENSOR7', 'Alignment sensor'), ('SENSOR8', 'Home sensor'),
+           ('FORWARD_LIMIT', 'Front limit'), ('BACKWARD_LIMIT', 'Rear limit')]
+
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(6)
+        top = QHBoxLayout()
+        self.align = SensorIndicator('DUT: ALIGNED', 'DUT: NOT ALIGNED')
+        self.home = SensorIndicator('HOME: REACHED', 'HOME: NOT AT HOME')
+        top.addWidget(self.align); top.addWidget(self.home)
+        layout.addLayout(top)
+        bottom = QHBoxLayout()
+        self.raw = {}
+        for key, name in self.RAW:
+            self.raw[key] = SensorIndicator(f'{name}: ENGAGED', f'{name}: clear', '#1565C0', '#4B5563')
+            bottom.addWidget(self.raw[key])
+        layout.addLayout(bottom)
+
+    def update_from(self, fields):
+        def flag(key):
+            return None if key not in fields else fields[key] == 'True'
+        self.align.set_state(flag('DUT_ALIGNED')); self.home.set_state(flag('HOME'))
+        for key, indicator in self.raw.items():
+            indicator.set_state(flag(key))
 
 
 class MotorTestWindow(QWidget):
@@ -351,11 +382,8 @@ class MotorTestWindow(QWidget):
             layout.addWidget(panel)
         self.status = QLabel()
         layout.addWidget(self.status)
-        sensor_row = QHBoxLayout()
-        self.align_indicator = SensorIndicator('DUT: ALIGNED', 'DUT: NOT ALIGNED')
-        self.home_indicator = SensorIndicator('HOME: REACHED', 'HOME: NOT AT HOME')
-        sensor_row.addWidget(self.align_indicator); sensor_row.addWidget(self.home_indicator)
-        layout.addLayout(sensor_row)
+        self.sensor_panel = SensorPanel()
+        layout.addWidget(self.sensor_panel)
         calibrate = QPushButton('CALIBRATE HOME')
         calibrate.setObjectName('calibrateButton'); calibrate.setMinimumHeight(56)
         calibrate.clicked.connect(parent.calibrate_home)
@@ -373,8 +401,7 @@ class MotorTestWindow(QWidget):
 
     def update_position_labels(self):
         self.status.setText(self.main_window.position_text())
-        aligned, home = self.main_window.sensor_states()
-        self.align_indicator.set_state(aligned); self.home_indicator.set_state(home)
+        self.sensor_panel.update_from(self.main_window.status_fields)
 
 
 class MainWindow(QMainWindow):
@@ -704,11 +731,8 @@ class MainWindow(QMainWindow):
             "color: white; background-color: rgba(11, 19, 32, 180); padding: 6px; border-radius: 5px;")
         self.step_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.layout.addWidget(self.step_label)
-        sensor_row = QHBoxLayout()
-        self.align_indicator = SensorIndicator('DUT: ALIGNED', 'DUT: NOT ALIGNED')
-        self.home_indicator = SensorIndicator('HOME: REACHED', 'HOME: NOT AT HOME')
-        sensor_row.addWidget(self.align_indicator); sensor_row.addWidget(self.home_indicator)
-        self.layout.addLayout(sensor_row)
+        self.sensor_panel = SensorPanel()
+        self.layout.addWidget(self.sensor_panel)
 
         # ====================================
         # 1. CONNECT RASPBERRY PI BOX
@@ -1008,7 +1032,7 @@ class MainWindow(QMainWindow):
                 else: self.log('Home calibrated: DUT 1 is at the test station and the origin is recorded.','success')
             return
         if self.pending and self.pending[0]=='retract' and line=='NEMA23_COMPLETE':
-            self.stop_all(); self.log('Rear switch not reached within 3000 pulses.', 'error'); return
+            self.stop_all(); self.log(f'Rear switch not reached within {RETRACT_MAX_STEPS} pulses.', 'error'); return
         if self.pending and self.pending[0]=='retract' and line=='NEMA23_STOPPED_INTERLOCK':
             self.pending=('rear_check',); return
         if self.pending and self.pending[0]=='move' and line==f'NEMA{self.pending[1]}_COMPLETE':
@@ -1033,7 +1057,7 @@ class MainWindow(QMainWindow):
 
     def update_sensor_indicators(self):
         aligned,home=self.sensor_states()
-        self.align_indicator.set_state(aligned); self.home_indicator.set_state(home)
+        self.sensor_panel.update_from(self.status_fields)
         old_aligned,old_home=self.last_sensor_states
         if aligned is not None and old_aligned is not None:
             if aligned and not old_aligned: self.log('DUT aligned.','success')
@@ -1158,8 +1182,8 @@ class MainWindow(QMainWindow):
                 if self.motors_busy() or not self.rp_connected:
                     self.fail_move('Cannot retract'); return
                 self.pending=('retract',)
-                self.send('MOVE 23 BACKWARD 3000')
-                self.command_timer.start(40000); return
+                self.send(f'MOVE 23 BACKWARD {RETRACT_MAX_STEPS}')
+                self.command_timer.start(20000+RETRACT_MAX_STEPS*20); return
             if m=='align':
                 if self.status_fields.get('DUT_ALIGNED')=='True':
                     continue
