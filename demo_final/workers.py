@@ -1,4 +1,5 @@
 import queue
+from pathlib import Path
 import posixpath
 from hardware_config import CONFIG, load
 import shlex
@@ -27,15 +28,30 @@ class ControllerWorker(QThread):
         try:
             host,port,user,password,path=self.args
             ssh.connect(host,port=port,username=user,password=password,timeout=8,auth_timeout=8,banner_timeout=8)
-            load()
-            remote_config=posixpath.join(posixpath.dirname(path), "hardware_config.json")
+            load()  # validate the local file first; refuse to upload anything invalid
+            local_bytes=Path(CONFIG).read_bytes()
+            if not local_bytes.strip(): raise RuntimeError(f'Local hardware config is empty: {CONFIG}')
             with ssh.open_sftp() as sftp:
-                sftp.put(str(CONFIG), remote_config)
+                if not posixpath.isabs(path): path=posixpath.join(sftp.normalize('.'),path)
+                try: sftp.stat(path)
+                except IOError: raise RuntimeError(f'Controller script not found on the Pi: {path}')
+                remote_config=posixpath.join(posixpath.dirname(path),'hardware_config.json')
+                tmp=remote_config+'.tmp'
+                # Write to a temp file and rename, so the controller can never read a half-written or empty config
+                with sftp.open(tmp,'wb') as f: f.write(local_bytes)
+                try: sftp.posix_rename(tmp,remote_config)
+                except IOError:
+                    try: sftp.remove(remote_config)
+                    except IOError: pass
+                    sftp.rename(tmp,remote_config)
+                with sftp.open(remote_config,'rb') as f: uploaded=f.read()
+                if uploaded!=local_bytes: raise RuntimeError(f'Hardware config upload to {remote_config} did not verify')
+            self.line.emit(f'Uploaded hardware config to {remote_config}')
             transport=ssh.get_transport(); transport.set_keepalive(5)
             channel=transport.open_session(timeout=8)
             channel.set_combine_stderr(True)
             channel.settimeout(2)
-            channel.exec_command('python3 -u '+shlex.quote(path))
+            channel.exec_command('python3 -u '+shlex.quote(path)+' '+shlex.quote(remote_config))
             buf=b''; last=time.monotonic(); ready=False; started=last
             while not self.stopping.is_set():
                 if channel.recv_ready():

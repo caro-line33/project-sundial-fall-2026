@@ -522,6 +522,12 @@ class MainWindow(QMainWindow):
                 border: 1px solid {c['locked_border']};
                 color: {c['locked_text']};
             }}
+            QPushButton:pressed {{ padding-top: 9px; padding-bottom: 7px; }}
+            QPushButton#stopButton {{
+                background-color: #C62828; border: 1px solid #E57373;
+                color: #FFFFFF; font-weight: 800; padding: 8px 18px;
+            }}
+            QPushButton#stopButton:hover {{ background-color: #E53935; }}
             QPushButton#headerButton {{
                 background-color: {c['header_button']};
                 border: 1px solid {c['header_edge']};
@@ -537,6 +543,7 @@ class MainWindow(QMainWindow):
                 padding: 5px 7px;
                 selection-background-color: {c['accent']};
             }}
+            QLineEdit:focus {{ border: 2px solid {c['accent_hover']}; }}
             QLineEdit:disabled {{
                 background-color: {c['disabled_input']};
                 color: {c['locked_text']};
@@ -558,6 +565,10 @@ class MainWindow(QMainWindow):
                 selection-color: #FFFFFF;
             }}
 
+            QSplitter::handle {{ background: transparent; height: 8px; }}
+            QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
+            QScrollBar::handle:vertical {{ background: {c['input_border']}; border-radius: 5px; min-height: 24px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
             QTextEdit#logOutput {{
                 background-color: {c['log']};
                 color: #F1F5FA;
@@ -628,6 +639,8 @@ class MainWindow(QMainWindow):
 
     def init_ui(self):
         self.layout = QVBoxLayout(self.central_widget)
+        self.layout.setContentsMargins(18, 14, 18, 14)
+        self.layout.setSpacing(10)
 
         # ====================================
         # HEADER WITH TITLE AND SHOW/HIDE LOG
@@ -644,6 +657,9 @@ class MainWindow(QMainWindow):
         self.toggle_log.setObjectName("headerButton")
         self.toggle_log.clicked.connect(self.show_hide_log)
 
+        self.conn_pill = QLabel()
+        self.set_connection_state(False)
+
         self.theme_select = QPushButton("Switch Color Theme")
         self.theme_select.clicked.connect(self.apply_theme)
         self.title_layout = QVBoxLayout()
@@ -651,6 +667,7 @@ class MainWindow(QMainWindow):
         self.title_layout.addWidget(self.subheader_text)
         self.frame_layout.addLayout(self.title_layout, 10)
 
+        self.frame_layout.addWidget(self.conn_pill)
         self.frame_layout.addWidget(self.toggle_log, 1)
         self.frame_layout.addWidget(self.theme_select)
         self.layout.addWidget(self.header_frame, 1)
@@ -680,7 +697,7 @@ class MainWindow(QMainWindow):
 
         self.ip_address_box = EntryLine(
             prompt="IP Address:",
-            default_value="35.12.214.74"
+            default_value="35.9.42.197"
         )
 
         self.username_box = EntryLine(
@@ -690,7 +707,7 @@ class MainWindow(QMainWindow):
 
         self.password_box = EntryLine(
             prompt="Password:",
-            default_value=""
+            default_value="Sundial"
         )
 
         self.ssh_port_box = EntryLine(
@@ -709,7 +726,7 @@ class MainWindow(QMainWindow):
         self.connect_RP.add_item(self.username_box)
         self.connect_RP.add_item(self.password_box)
         self.connect_RP.add_item(self.ssh_port_box)
-        self.remote_path = EntryLine("Remote controller path:", "motor_controller.py")
+        self.remote_path = EntryLine("Remote controller path:", "/home/ece489/ece480fall2026/demo_final/motor_controller.py")
         self.connect_RP.add_item(self.remote_path)
         config_button = QPushButton("Edit hardware configuration")
         config_button.clicked.connect(self.edit_hardware)
@@ -813,6 +830,7 @@ class MainWindow(QMainWindow):
         self.continue_button.setEnabled(False)
         self.testing_setup.add_item(self.continue_button)
         self.stop_button = QPushButton("STOP ALL")
+        self.stop_button.setObjectName("stopButton")
         self.stop_button.clicked.connect(self.stop_all)
         self.frame_layout.addWidget(self.stop_button)
 
@@ -899,7 +917,7 @@ class MainWindow(QMainWindow):
 
     def connection_lost(self, msg):
         self.jog_timer.stop(); self.jog_motor=None
-        self.rp_connected=False; self.motor_pins=False; self.origin_set=False
+        self.rp_connected=False; self.motor_pins=False; self.origin_set=False; self.set_connection_state(False)
         self.position_known={"nema17":False,"nema23":False}
         self.pending=None; self.sequence=[]; self.active_dut=None; self.zero_wait.clear()
         self.seek_legs=[]; self.status_fields={}; self.last_sensor_states=(None,None); self.update_sensor_indicators()
@@ -944,7 +962,7 @@ class MainWindow(QMainWindow):
             return
         self.log(line)
         if line=='READY':
-            self.rp_connected=True; self.motor_pins=True; self.testing_setup.setEnabled(True)
+            self.rp_connected=True; self.motor_pins=True; self.testing_setup.setEnabled(True); self.set_connection_state(True)
             self.update_navigation(); return
         if line.startswith('ZEROED '):
             self.zero_wait.discard(line.split()[-1])
@@ -963,6 +981,12 @@ class MainWindow(QMainWindow):
             if self.pending or self.active_dut is not None:
                 self.send('STOP ALL')
             self.fail_move(line)
+
+    def set_connection_state(self, connected):
+        color, text = ('#2E7D32', '●  Connected') if connected else ('#6B7785', '●  Disconnected')
+        self.conn_pill.setText(text)
+        self.conn_pill.setStyleSheet(f'color: white; background-color: {color}; padding: 5px 12px; '
+                                     'border-radius: 12px; font-weight: 700; font-size: 12px;')
 
     def sensor_states(self):
         f=self.status_fields
