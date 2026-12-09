@@ -163,6 +163,10 @@ class InfoBox(QGroupBox):
         self.entry_boxes.addLayout(layout)
 
 
+# Safety cap (pulses) when advancing NEMA 23 toward the forward limit switch
+ADVANCE_MAX_STEPS = 5000
+
+
 class DUTSelector(QWidget):
     positionSelected = pyqtSignal(int)
     topPositionChanged = pyqtSignal()
@@ -221,7 +225,8 @@ class DUTSelector(QWidget):
 
         radius = min(self.width(), self.height()) * 0.35
 
-        board_angle = math.radians(self.angle_deg - 90)
+        # DUT 1 is at the BOTTOM (test station) when the angle is 0; positions increase clockwise.
+        board_angle = math.radians(self.angle_deg + 90)
         for i, button in enumerate(self.buttons):
             angle = board_angle + i * (2 * math.pi / len(self.buttons))
 
@@ -236,8 +241,9 @@ class DUTSelector(QWidget):
 
     @property
     def top_position(self):
+        # Kept under its old name: this is the position currently at the test station (bottom middle).
         spacing = 360 / len(self.buttons)
-        # Positions increase clockwise, so clockwise board motion brings lower IDs to the top.
+        # Positions increase clockwise, so clockwise board motion brings lower IDs to the station.
         slot = math.floor(0.5 - self.angle_deg / spacing)
         return slot % len(self.buttons) + 1
 
@@ -289,6 +295,12 @@ class DUTSelector(QWidget):
             25
         )
 
+        # Red square around the bottom-middle test station, where the DUT aligns
+        station_y = center_y + min(self.width(), self.height()) * 0.35
+        painter.setPen(QPen(QColor("#B0B8C4" if disabled else "#E53935"), 3))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(center_x - 24, station_y - 24, 48, 48), 6, 6)
+
         # Center label
         painter.setPen(QColor(label_color))
         painter.drawText(
@@ -296,6 +308,22 @@ class DUTSelector(QWidget):
             Qt.AlignmentFlag.AlignCenter,
             "DUT"
         )
+
+
+class SensorIndicator(QLabel):
+    """Coloured pill showing a photo-sensor state: True = green, False = red, None = grey (unknown)."""
+    def __init__(self, on_text, off_text):
+        super().__init__()
+        self.on_text, self.off_text = on_text, off_text
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.set_state(None)
+
+    def set_state(self, state):
+        text, color = {True: (self.on_text, '#2E7D32'), False: (self.off_text, '#B71C1C'),
+                       None: (self.off_text.split(':')[0] + ': --', '#555555')}[state]
+        self.setText(text)
+        self.setStyleSheet(f'color: white; background-color: {color}; padding: 4px 10px; '
+                           'border-radius: 5px; font-weight: 700;')
 
 
 class MotorTestWindow(QWidget):
@@ -323,7 +351,18 @@ class MotorTestWindow(QWidget):
             layout.addWidget(panel)
         self.status = QLabel()
         layout.addWidget(self.status)
-        for label, fn in [('Set home / zero',parent.set_current_position_as_origin),('Return to origin',parent.return_to_origin),('STOP ALL',parent.stop_all)]:
+        sensor_row = QHBoxLayout()
+        self.align_indicator = SensorIndicator('DUT: ALIGNED', 'DUT: NOT ALIGNED')
+        self.home_indicator = SensorIndicator('HOME: REACHED', 'HOME: NOT AT HOME')
+        sensor_row.addWidget(self.align_indicator); sensor_row.addWidget(self.home_indicator)
+        layout.addLayout(sensor_row)
+        calibrate = QPushButton('CALIBRATE HOME')
+        calibrate.setObjectName('calibrateButton'); calibrate.setMinimumHeight(56)
+        calibrate.clicked.connect(parent.calibrate_home)
+        layout.addWidget(calibrate)
+        for label, fn in [('Align DUT (use sensor)',parent.align_dut),
+                          ('Advance to forward limit',parent.advance_to_limit),
+                          ('Return to origin',parent.return_to_origin),('STOP ALL',parent.stop_all)]:
             button=QPushButton(label); button.clicked.connect(fn); layout.addWidget(button)
         self.update_position_labels()
 
@@ -334,6 +373,8 @@ class MotorTestWindow(QWidget):
 
     def update_position_labels(self):
         self.status.setText(self.main_window.position_text())
+        aligned, home = self.main_window.sensor_states()
+        self.align_indicator.set_state(aligned); self.home_indicator.set_state(home)
 
 
 class MainWindow(QMainWindow):
@@ -373,6 +414,9 @@ class MainWindow(QMainWindow):
         self.total_device_locations = 12
         self.controller = None
         self.status_fields = {}
+        self.last_sensor_states = (None, None)
+        self.seek_kind = None
+        self.seek_legs = []
         self.pending = None
         self.sequence = []
         self.active_dut = None
@@ -495,6 +539,20 @@ class MainWindow(QMainWindow):
                 border: 1px solid {c['locked_border']};
                 color: {c['locked_text']};
             }}
+            QPushButton:pressed {{ padding-top: 9px; padding-bottom: 7px; }}
+            QPushButton#calibrateButton {{
+                background-color: #108A66; border: 1px solid #34D399;
+                color: #FFFFFF; font-size: 17px; font-weight: 800; letter-spacing: 1px; padding: 14px;
+            }}
+            QPushButton#calibrateButton:hover {{ background-color: #14A57A; }}
+            QPushButton#calibrateButton:disabled {{
+                background-color: {c['disabled_button']}; border: 1px solid {c['locked_border']}; color: {c['locked_text']};
+            }}
+            QPushButton#stopButton {{
+                background-color: #C62828; border: 1px solid #E57373;
+                color: #FFFFFF; font-weight: 800; padding: 8px 18px;
+            }}
+            QPushButton#stopButton:hover {{ background-color: #E53935; }}
             QPushButton#headerButton {{
                 background-color: {c['header_button']};
                 border: 1px solid {c['header_edge']};
@@ -510,6 +568,7 @@ class MainWindow(QMainWindow):
                 padding: 5px 7px;
                 selection-background-color: {c['accent']};
             }}
+            QLineEdit:focus {{ border: 2px solid {c['accent_hover']}; }}
             QLineEdit:disabled {{
                 background-color: {c['disabled_input']};
                 color: {c['locked_text']};
@@ -531,6 +590,10 @@ class MainWindow(QMainWindow):
                 selection-color: #FFFFFF;
             }}
 
+            QSplitter::handle {{ background: transparent; height: 8px; }}
+            QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
+            QScrollBar::handle:vertical {{ background: {c['input_border']}; border-radius: 5px; min-height: 24px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
             QTextEdit#logOutput {{
                 background-color: {c['log']};
                 color: #F1F5FA;
@@ -601,6 +664,8 @@ class MainWindow(QMainWindow):
 
     def init_ui(self):
         self.layout = QVBoxLayout(self.central_widget)
+        self.layout.setContentsMargins(18, 14, 18, 14)
+        self.layout.setSpacing(10)
 
         # ====================================
         # HEADER WITH TITLE AND SHOW/HIDE LOG
@@ -617,6 +682,9 @@ class MainWindow(QMainWindow):
         self.toggle_log.setObjectName("headerButton")
         self.toggle_log.clicked.connect(self.show_hide_log)
 
+        self.conn_pill = QLabel()
+        self.set_connection_state(False)
+
         self.theme_select = QPushButton("Switch Color Theme")
         self.theme_select.clicked.connect(self.apply_theme)
         self.title_layout = QVBoxLayout()
@@ -624,6 +692,7 @@ class MainWindow(QMainWindow):
         self.title_layout.addWidget(self.subheader_text)
         self.frame_layout.addLayout(self.title_layout, 10)
 
+        self.frame_layout.addWidget(self.conn_pill)
         self.frame_layout.addWidget(self.toggle_log, 1)
         self.frame_layout.addWidget(self.theme_select)
         self.layout.addWidget(self.header_frame, 1)
@@ -635,6 +704,11 @@ class MainWindow(QMainWindow):
             "color: white; background-color: rgba(11, 19, 32, 180); padding: 6px; border-radius: 5px;")
         self.step_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.layout.addWidget(self.step_label)
+        sensor_row = QHBoxLayout()
+        self.align_indicator = SensorIndicator('DUT: ALIGNED', 'DUT: NOT ALIGNED')
+        self.home_indicator = SensorIndicator('HOME: REACHED', 'HOME: NOT AT HOME')
+        sensor_row.addWidget(self.align_indicator); sensor_row.addWidget(self.home_indicator)
+        self.layout.addLayout(sensor_row)
 
         # ====================================
         # 1. CONNECT RASPBERRY PI BOX
@@ -648,7 +722,7 @@ class MainWindow(QMainWindow):
 
         self.ip_address_box = EntryLine(
             prompt="IP Address:",
-            default_value="35.12.214.74"
+            default_value="35.9.42.197"
         )
 
         self.username_box = EntryLine(
@@ -658,7 +732,7 @@ class MainWindow(QMainWindow):
 
         self.password_box = EntryLine(
             prompt="Password:",
-            default_value=""
+            default_value="Sundial"
         )
 
         self.ssh_port_box = EntryLine(
@@ -677,7 +751,7 @@ class MainWindow(QMainWindow):
         self.connect_RP.add_item(self.username_box)
         self.connect_RP.add_item(self.password_box)
         self.connect_RP.add_item(self.ssh_port_box)
-        self.remote_path = EntryLine("Remote controller path:", "motor_controller.py")
+        self.remote_path = EntryLine("Remote controller path:", "/home/ece489/ece480fall2026/demo_final/motor_controller.py")
         self.connect_RP.add_item(self.remote_path)
         config_button = QPushButton("Edit hardware configuration")
         config_button.clicked.connect(self.edit_hardware)
@@ -773,6 +847,11 @@ class MainWindow(QMainWindow):
         # Move the existing Test Motors button onto the last page (index 2).
         self.motor_pin_setup.main_layout.removeWidget(self.test_motors_button)
         self.testing_setup.add_item(self.test_motors_button)
+        self.calibrate_button = QPushButton("CALIBRATE HOME")
+        self.calibrate_button.setObjectName("calibrateButton")
+        self.calibrate_button.setMinimumHeight(56)
+        self.calibrate_button.clicked.connect(self.calibrate_home)
+        self.testing_setup.add_item(self.calibrate_button)
         self.begin_button = QPushButton("Begin DUT positioning")
         self.begin_button.clicked.connect(self.begin_duts)
         self.testing_setup.add_item(self.begin_button)
@@ -781,6 +860,7 @@ class MainWindow(QMainWindow):
         self.continue_button.setEnabled(False)
         self.testing_setup.add_item(self.continue_button)
         self.stop_button = QPushButton("STOP ALL")
+        self.stop_button.setObjectName("stopButton")
         self.stop_button.clicked.connect(self.stop_all)
         self.frame_layout.addWidget(self.stop_button)
 
@@ -867,9 +947,10 @@ class MainWindow(QMainWindow):
 
     def connection_lost(self, msg):
         self.jog_timer.stop(); self.jog_motor=None
-        self.rp_connected=False; self.motor_pins=False; self.origin_set=False
+        self.rp_connected=False; self.motor_pins=False; self.origin_set=False; self.set_connection_state(False)
         self.position_known={"nema17":False,"nema23":False}
         self.pending=None; self.sequence=[]; self.active_dut=None; self.zero_wait.clear()
+        self.seek_legs=[]; self.status_fields={}; self.last_sensor_states=(None,None); self.update_sensor_indicators()
         self.command_timer.stop(); self.continue_button.setEnabled(False)
         self.testing_setup.setEnabled(False); self.rp_connect_button.setEnabled(True)
         self.update_navigation(); self.refresh_position_displays(); self.refresh_current_device_label()
@@ -883,7 +964,12 @@ class MainWindow(QMainWindow):
                 self.nema23_position_steps=int(self.status_fields['POSITION23'])
             except (KeyError,ValueError): return
             self.dut_selector.set_angle(self.nema17_position_deg)
+            self.update_sensor_indicators()
             self.refresh_position_displays(); self.refresh_current_device_label()
+            if self.pending and self.pending[0]=='advance_done' and self.status_fields.get('MOVING23')=='False':
+                self.pending=None; self.command_timer.stop(); self.after_move()
+            if self.pending and self.pending[0]=='seek_done' and self.status_fields.get('MOVING17')=='False':
+                self.pending=None; self.command_timer.stop(); self.seek_legs=[]; self.after_move()
             if self.pending and self.pending[0]=='jog_idle' and self.status_fields.get('MOVING'+self.pending[1])=='False':
                 self.pending=None; self.command_timer.stop()
             if self.pending and self.pending[0]=='rear_check':
@@ -896,14 +982,30 @@ class MainWindow(QMainWindow):
                     self.pending=None; self.command_timer.stop(); self.after_move()
                 else: self.fail_move('Unexpected final position')
             return
+        if line in ('DUT_ALIGNED','DUT_NOT_ALIGNED','DUT_HOME_POSITION'):
+            return  # shown via the indicators and the transition messages from the STATUS line
+        if line in ('NEMA17_ALIGNED','NEMA17_HOME_REACHED') and self.pending and self.pending[0]=='seek':
+            self.log(line,'success'); self.pending=('seek_done',); return
+        if line=='NEMA23_FORWARD_LIMIT_REACHED' and self.pending and self.pending[0]=='advance':
+            self.log('Forward limit reached.','success'); self.pending=('advance_done',); return
+        if line.startswith('NEMA23_SEEK_FAILED') and self.pending and self.pending[0]=='advance':
+            self.send('STOP ALL'); self.fail_move(f'Forward limit not reached within {ADVANCE_MAX_STEPS} pulses.'); return
+        if line.startswith('NEMA17_SEEK_FAILED') and self.pending and self.pending[0]=='seek':
+            if self.seek_legs:
+                self.log('Sensor not found in that direction; searching the other way.','warning'); self.seek_leg()
+            else:
+                self.send('STOP ALL'); self.fail_move(f'Photo sensor ({self.seek_kind}) not found within search range.')
+            return
         self.log(line)
         if line=='READY':
-            self.rp_connected=True; self.motor_pins=True; self.testing_setup.setEnabled(True)
+            self.rp_connected=True; self.motor_pins=True; self.testing_setup.setEnabled(True); self.set_connection_state(True)
             self.update_navigation(); return
         if line.startswith('ZEROED '):
             self.zero_wait.discard(line.split()[-1])
             if not self.zero_wait:
                 self.origin_set=True; self.position_known={"nema17":True,"nema23":True}; self.command_timer.stop()
+                if self.sequence: self.after_move()
+                else: self.log('Home calibrated: DUT 1 is at the test station and the origin is recorded.','success')
             return
         if self.pending and self.pending[0]=='retract' and line=='NEMA23_COMPLETE':
             self.stop_all(); self.log('Rear switch not reached within 3000 pulses.', 'error'); return
@@ -917,6 +1019,64 @@ class MainWindow(QMainWindow):
             if self.pending or self.active_dut is not None:
                 self.send('STOP ALL')
             self.fail_move(line)
+
+    def set_connection_state(self, connected):
+        color, text = ('#2E7D32', '●  Connected') if connected else ('#6B7785', '●  Disconnected')
+        self.conn_pill.setText(text)
+        self.conn_pill.setStyleSheet(f'color: white; background-color: {color}; padding: 5px 12px; '
+                                     'border-radius: 12px; font-weight: 700; font-size: 12px;')
+
+    def sensor_states(self):
+        f=self.status_fields
+        if 'DUT_ALIGNED' not in f or 'HOME' not in f: return None,None
+        return f['DUT_ALIGNED']=='True', f['HOME']=='True'
+
+    def update_sensor_indicators(self):
+        aligned,home=self.sensor_states()
+        self.align_indicator.set_state(aligned); self.home_indicator.set_state(home)
+        old_aligned,old_home=self.last_sensor_states
+        if aligned is not None and old_aligned is not None:
+            if aligned and not old_aligned: self.log('DUT aligned.','success')
+            elif old_aligned and not aligned: self.log('DUT alignment lost.','warning')
+        if home is not None and old_home is not None:
+            if home and not old_home: self.log('Home position reached.','success')
+            elif old_home and not home: self.log('Left home position.','info')
+        self.last_sensor_states=(aligned,home)
+
+    def start_seek(self,kind,legs):
+        # Rotate NEMA 17 until the photo sensor condition is met. legs = [(direction, max_steps), ...]
+        if not self.rp_connected: return False
+        if self.status_fields.get('BACKWARD_LIMIT')!='True' or self.status_fields.get('FORWARD_LIMIT')!='False':
+            self.log('Retract NEMA 23 before rotating.','error'); return False
+        self.seek_kind=kind; self.seek_legs=list(legs)
+        return self.seek_leg()
+
+    def seek_leg(self):
+        d,n=self.seek_legs.pop(0)
+        self.pending=('seek',)
+        self.send(f'SEEK 17 {self.seek_kind} {d} {n}')
+        self.command_timer.start(15000+n*30); return True
+
+    def fine_legs(self):
+        # Small search around the current spot: half a DUT pitch each way (CW first, then back through to the other side)
+        half=self.ppr//24
+        return [('CW',half),('CCW',2*half)]
+
+    def align_dut(self):
+        if self.motors_busy() or self.active_dut is not None or self.sequence: return
+        self.start_seek('ALIGN',self.fine_legs())
+
+    def calibrate_home(self):
+        # One-button home: retract NEMA 23, rotate NEMA 17 until both home-position sensors are engaged, then zero both axes.
+        if not self.rp_connected or self.motors_busy() or self.active_dut is not None or self.sequence: return
+        self.log('Calibrating home: retracting NEMA 23, then rotating NEMA 17 to the home position (both sensors).')
+        self.origin_set=False
+        self.sequence=[('rear',0),('findhome',0),('zero_home',0)]
+        self.after_move()
+
+    def advance_to_limit(self):
+        if not self.rp_connected or self.motors_busy() or self.active_dut is not None or self.sequence: return
+        self.sequence=[('advance',0)]; self.after_move()
 
     def send(self,cmd):
         if not self.rp_connected: return False
@@ -963,21 +1123,35 @@ class MainWindow(QMainWindow):
         self.send(f"MOVE {m} {'CW' if delta>0 else 'CCW'} {abs(delta)}")
         self.command_timer.start(int(15000+abs(delta)*30)); return True
 
-    def set_current_position_as_origin(self):
-        if not self.rp_connected or self.motors_busy() or self.active_dut is not None or self.sequence: return
-        if self.status_fields.get('HOME')!='True' or self.status_fields.get('BACKWARD_LIMIT')!='True' or self.status_fields.get('FORWARD_LIMIT')!='False':
-            self.log('Align DUT 1 at home and retract NEMA 23 first.', 'error'); return
-        if QMessageBox.question(self,'Confirm home','Confirm DUT 1 is physically at the test station and NEMA 23 is fully retracted.') != QMessageBox.StandardButton.Yes: return
-        self.zero_wait={'17','23'}; self.send('ZERO 17'); self.send('ZERO 23'); self.command_timer.start(5000)
-
     def return_to_origin(self):
         if not self.origin_set or self.motors_busy() or self.active_dut is not None: return
-        self.sequence=[('23',-self.nema23_position_steps),('17',-int(self.status_fields['POSITION17']))]
+        self.sequence=[('rear',0),('zero23',0),('17',-int(self.status_fields['POSITION17'])),('home_check',0)]
         self.after_move()
 
     def after_move(self):
         while self.sequence:
             m,d=self.sequence.pop(0)
+            if m=='note':
+                self.log(d,'success'); continue
+            if m=='zero_home':
+                f=self.status_fields
+                if f.get('HOME')!='True' or f.get('BACKWARD_LIMIT')!='True' or f.get('FORWARD_LIMIT')!='False':
+                    self.fail_move('Home position not confirmed by sensors; calibration aborted.'); return
+                self.zero_wait={'17','23'}; self.send('ZERO 17'); self.send('ZERO 23'); self.command_timer.start(5000); return
+            if m=='zero23':
+                # Re-zero the linear counter once fully retracted (rear switch), so pulse counts stay meaningful
+                self.zero_wait={'23'}; self.send('ZERO 23'); self.command_timer.start(5000); return
+            if m=='findhome':
+                if not self.start_seek('HOME',[('CW',2*self.ppr+self.ppr//12)]): self.fail_move('Cannot search for home')
+                return
+            if m=='advance':
+                if self.status_fields.get('DUT_ALIGNED')!='True':
+                    self.stop_all(); self.log('DUT alignment sensor not triggered; forward movement blocked.', 'error'); return
+                if self.motors_busy() or not self.rp_connected:
+                    self.fail_move('Cannot advance'); return
+                self.pending=('advance',)
+                self.send(f'ADVANCE 23 {ADVANCE_MAX_STEPS}')
+                self.command_timer.start(20000+ADVANCE_MAX_STEPS*20); return
             if m=='rear':
                 if self.status_fields.get('BACKWARD_LIMIT')=='True' and self.status_fields.get('FORWARD_LIMIT')=='False':
                     continue
@@ -986,13 +1160,25 @@ class MainWindow(QMainWindow):
                 self.pending=('retract',)
                 self.send('MOVE 23 BACKWARD 3000')
                 self.command_timer.start(40000); return
+            if m=='align':
+                if self.status_fields.get('DUT_ALIGNED')=='True':
+                    continue
+                self.log('DUT not aligned by commanded position; searching with the alignment sensor.','warning')
+                if not self.start_seek('ALIGN',self.fine_legs()): self.fail_move('Cannot align DUT')
+                return
+            if m=='home_check':
+                if self.status_fields.get('HOME')=='True':
+                    self.log('Returned to origin; home position confirmed by sensors.','success'); continue
+                self.log('Home sensor not engaged after return; searching with the home sensor.','warning')
+                if not self.start_seek('HOME',self.fine_legs()): self.fail_move('Cannot confirm home')
+                return
             if m=='23' and d>0 and self.active_dut is not None and self.status_fields.get('DUT_ALIGNED')!='True':
                 self.stop_all(); self.log('DUT alignment sensor not triggered; forward movement blocked.', 'error'); return
             if d:
                 if not self.move(m,d): self.fail_move('Sequence could not start')
                 return
         if self.active_dut is not None:
-            self.log(f'DUT {self.active_dut} positioned and advanced 1500 pulses. Verify mating before testing.', 'success')
+            self.log(f'DUT {self.active_dut} positioned and advanced to the forward limit. Verify mating before testing.', 'success')
             self.continue_button.setEnabled(True)
 
     def begin_duts(self):
@@ -1009,11 +1195,11 @@ class MainWindow(QMainWindow):
         current=int(self.status_fields['POSITION17'])
         target=round(-(self.active_dut-1)*self.ppr/12)
         delta=(target-current+self.ppr//2)%self.ppr-self.ppr//2
-        self.sequence=[('rear',0),('17',delta),('23',1500)]; self.after_move()
+        self.sequence=[('rear',0),('zero23',0),('17',delta),('align',0),('advance',0)]; self.after_move()
 
     def fail_move(self,msg):
         self.jog_timer.stop(); self.jog_motor=None
-        self.pending=None; self.sequence=[]; self.active_dut=None; self.zero_wait.clear()
+        self.pending=None; self.sequence=[]; self.seek_legs=[]; self.active_dut=None; self.zero_wait.clear()
         self.origin_set=False; self.position_known={"nema17":False,"nema23":False}
         self.command_timer.stop(); self.continue_button.setEnabled(False)
         self.refresh_current_device_label(); self.refresh_position_displays(); self.log(msg,'error')

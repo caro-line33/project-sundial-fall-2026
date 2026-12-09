@@ -35,6 +35,7 @@ LIMIT_ENGAGED_WHEN_ACTIVE = True
 # MOTOR CONTROL PARAMETERS
 STEP_HIGH_S = 0.001
 STEP_LOW_S = 0.005
+SEEK_STEP_LOW_S = 0.012  # slower stepping while searching for a photo sensor so a narrow slot is not stepped over
 ENABLE_SETTLE_S = 0.5
 DIR_SETTLE_S = 0.005
 
@@ -46,6 +47,7 @@ direction = {'17': 1, '23': 1}
 remaining = {'17': None, '23': None}
 position = {'17': 0, '23': 0}
 jog_deadline = {'17': None, '23': None}
+seek = {'17': None, '23': None}  # None, 'ALIGN' or 'HOME': stop pulsing when that photo sensor condition is met
 pulses = {'17': PUL17, '23': PUL23}
 dirs = {'17': DIR17, '23': DIR23}
 enables = {'17': ENA17, '23': ENA23}
@@ -72,6 +74,10 @@ def home_position():
 
 def dut_aligned():
     return engaged(dut_alignment_sensor, OPTICAL_ENGAGED_WHEN_ACTIVE)
+
+# PHOTO SENSOR SEEK TARGETS (used by the SEEK command)
+SEEK_TARGETS = {'ALIGN': dut_aligned, 'HOME': home_position, 'FWD_LIMIT': forward_limit}
+SEEK_DONE_MSG = {'ALIGN': 'NEMA17_ALIGNED', 'HOME': 'NEMA17_HOME_REACHED', 'FWD_LIMIT': 'NEMA23_FORWARD_LIMIT_REACHED'}
 
 # SENSOR MOVEMENT POLICIES
 def can_move(motor, d):
@@ -107,6 +113,7 @@ def stop_locked(motor):
 
         moving[m].clear()
         jog_deadline[m] = None
+        seek[m] = None
 
         pulses[m].off()
 
@@ -134,6 +141,11 @@ def limits_changed():
     with state_lock:
         if shutdown.is_set():
             return
+        if moving['23'].is_set() and seek['23'] == 'FWD_LIMIT' and forward_limit():
+            stop_locked('23')
+            print(SEEK_DONE_MSG['FWD_LIMIT'], flush=True)
+            print_status()
+            return
         for m in ('23','17'):
             if moving[m].is_set() and not can_move(m, direction[m]):
                 stop_locked(m)
@@ -159,6 +171,20 @@ def motor_worker(motor):
                 if jog_deadline[motor] is not None and time.monotonic() >= jog_deadline[motor]:
                     stop_locked(motor)
                     print(f'NEMA{motor}_STOPPED_JOG_TIMEOUT', flush=True)
+                    print_status()
+                    continue
+
+                # Seek: stop as soon as the target sensor / limit is engaged (NEMA 17 keeps holding torque)
+                if seek[motor] is not None and SEEK_TARGETS[seek[motor]]():
+                    kind = seek[motor]
+                    if motor == '17':
+                        event.clear()
+                        seek[motor] = None
+                        remaining[motor] = None
+                        pulse.off()
+                    else:
+                        stop_locked(motor)
+                    print(SEEK_DONE_MSG[kind], flush=True)
                     print_status()
                     continue
 
@@ -195,21 +221,30 @@ def motor_worker(motor):
 
                         if motor == '17':
                             # Stop sending pulses but maintain holding torque
+                            kind = seek[motor]
                             event.clear()
                             remaining[motor] = None
+                            seek[motor] = None
                             pulse.off()
 
                         else:
+                            kind = seek[motor]
                             stop_locked(motor)
 
-                        print(
-                            f'NEMA{motor}_COMPLETE',
-                            flush=True
-                        )
+                        if kind is None:
+                            print(
+                                f'NEMA{motor}_COMPLETE',
+                                flush=True
+                            )
+                        elif SEEK_TARGETS[kind]():
+                            # Sensor engaged on the very last step
+                            print(SEEK_DONE_MSG[kind], flush=True)
+                        else:
+                            print(f'NEMA{motor}_SEEK_FAILED {kind}', flush=True)
 
                         print_status()
 
-            time.sleep(STEP_LOW_S)
+            time.sleep(SEEK_STEP_LOW_S if seek[motor] in ('ALIGN', 'HOME') else STEP_LOW_S)
 
     except Exception as exc:
 
@@ -225,7 +260,7 @@ def motor_worker(motor):
         with state_lock:
             stop_locked('ALL')
 
-def start_motor(motor, d, steps=None, jog=False):
+def start_motor(motor, d, steps=None, jog=False, seek_kind=None):
 
     if d not in (-1, 1):
         print('ERROR_INVALID_DIRECTION', flush=True)
@@ -252,6 +287,12 @@ def start_motor(motor, d, steps=None, jog=False):
                 f'ERROR_NEMA{motor}_INTERLOCK',
                 flush=True
             )
+            print_status()
+            return
+
+        # Already at the sensor target: nothing to do
+        if seek_kind is not None and SEEK_TARGETS[seek_kind]():
+            print(SEEK_DONE_MSG[seek_kind], flush=True)
             print_status()
             return
 
@@ -285,6 +326,7 @@ def start_motor(motor, d, steps=None, jog=False):
 
         # Set number of steps
         remaining[motor] = steps
+        seek[motor] = seek_kind
 
         # Start movement
         jog_deadline[motor] = time.monotonic() + 0.75 if jog else None
@@ -295,6 +337,8 @@ def start_motor(motor, d, steps=None, jog=False):
             if steps is None
             else f'STEPS={steps}'
         )
+        if seek_kind is not None:
+            mode += f' SEEK={seek_kind}'
 
         print(
             f'NEMA{motor}_STARTED DIRECTION={d} {mode}',
@@ -330,6 +374,27 @@ def process_command(line):
             m = parts[1]
             if moving[m].is_set() and jog_deadline[m] is not None and time.monotonic() < jog_deadline[m]:
                 jog_deadline[m] = time.monotonic() + 0.75
+    elif command == 'SEEK' and len(parts) == 5:
+        # SEEK 17 <ALIGN|HOME> <CW|CCW> <max_steps>: rotate until the photo sensor condition is met
+        kind = parts[2]
+        d = {'CW':1,'CCW':-1}.get(parts[3])
+        if parts[1] != '17' or kind not in SEEK_TARGETS or d is None:
+            print('ERROR_INVALID_SEEK', flush=True)
+            return True
+        try:
+            steps = int(parts[4])
+        except ValueError:
+            print('ERROR_INVALID_STEPS', flush=True)
+            return True
+        start_motor('17', d, steps, seek_kind=kind)
+    elif command == 'ADVANCE' and len(parts) == 3 and parts[1] == '23':
+        # ADVANCE 23 <max_steps>: move NEMA 23 forward until the forward limit switch is reached
+        try:
+            steps = int(parts[2])
+        except ValueError:
+            print('ERROR_INVALID_STEPS', flush=True)
+            return True
+        start_motor('23', 1, steps, seek_kind='FWD_LIMIT')
     elif command == 'MOVE' and len(parts) in (3,4):
         m = parts[1]
         d = {'FORWARD':1,'BACKWARD':-1,'CW':1,'CCW':-1}.get(parts[2])
